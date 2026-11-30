@@ -61,6 +61,10 @@ func TestParseRemote(t *testing.T) {
 		"https://x-access-token@github.com/o/r":   "o/r",
 		"https://gitlab.com/DrHayt/ghapp.git":     "/",
 		"git@github.example.com:DrHayt/ghapp.git": "/",
+		"https://GitHub.com/DrHayt/ghapp":         "DrHayt/ghapp",
+		"git@GITHUB.COM:DrHayt/ghapp.git":         "DrHayt/ghapp",
+		"git://github.com/DrHayt/ghapp.git":       "/",
+		"https://github.com:8443/DrHayt/ghapp":    "/",
 	} {
 		o, r := parseRemote("github.com", in)
 		if got := o + "/" + r; got != want {
@@ -472,6 +476,17 @@ func TestEndToEnd(t *testing.T) {
 		if got := run("", bin, "exec", "--", "git", "remote", "get-url", "--push", "origin"); got != "https://foo.ghe.com/acme/widgets.git" {
 			t.Errorf("ghe push url = %q", got)
 		}
+		// Hosts match case-insensitively, and rewrites cover origin's spelling.
+		for _, remote := range []string{"git@Foo.GHE.com:acme/widgets.git", "https://FOO.ghe.com/acme/widgets.git"} {
+			run("", "git", "remote", "set-url", "origin", remote)
+			if got := run("", bin, "exec", "--", "sh", "-c", `echo "$GH_TOKEN"`); got != "ghs_app456" {
+				t.Errorf("%s: token %q", remote, got)
+			}
+			if got := run("", bin, "exec", "--", "git", "remote", "get-url", "--push", "origin"); got != "https://foo.ghe.com/acme/widgets.git" {
+				t.Errorf("%s: push url = %q", remote, got)
+			}
+		}
+		run("", "git", "remote", "set-url", "origin", "git@foo.ghe.com:acme/widgets.git")
 		// The credential helper picks the app from the host git asks about.
 		if got := cred("foo.ghe.com"); got != ghe {
 			t.Errorf("ghe credential = %q", got)

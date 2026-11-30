@@ -194,21 +194,43 @@ func gitSettings(c *client) ([][2]string, error) {
 		{"credential." + base + ".helper", ""},
 		{"credential." + base + ".helper", "!'" + strings.ReplaceAll(self, "'", `'\''`) + "' git-credential"},
 		{"credential." + base + ".useHttpPath", "true"},
-		{"url." + base + "/.insteadOf", "git@" + c.cfg.Host + ":"},
-		{"url." + base + "/.insteadOf", "ssh://git@" + c.cfg.Host + "/"},
+	}
+	// insteadOf matches case-sensitively, so also cover origin's spelling of the host.
+	spellings := []string{c.cfg.Host}
+	if s := originHostSpelling(c.cfg.Host); s != "" && s != c.cfg.Host {
+		spellings = append(spellings, s)
+	}
+	for _, h := range spellings {
+		settings = append(settings,
+			[2]string{"url." + base + "/.insteadOf", "git@" + h + ":"},
+			[2]string{"url." + base + "/.insteadOf", "ssh://git@" + h + "/"})
 	}
 	// The human may rewrite https://host/ to SSH globally. Git prefers the longest
 	// match, so rules that include the owner win. pushInsteadOf beats insteadOf on
 	// push, so it needs the same rules.
 	if owner, _ := originRepo(c.cfg.Host); owner != "" {
 		target := base + "/" + owner + "/"
-		for _, from := range []string{target, "git@" + c.cfg.Host + ":" + owner + "/", "ssh://git@" + c.cfg.Host + "/" + owner + "/"} {
-			settings = append(settings,
-				[2]string{"url." + target + ".insteadOf", from},
-				[2]string{"url." + target + ".pushInsteadOf", from})
+		for _, h := range spellings {
+			for _, from := range []string{"https://" + h + "/" + owner + "/", "git@" + h + ":" + owner + "/", "ssh://git@" + h + "/" + owner + "/"} {
+				settings = append(settings,
+					[2]string{"url." + target + ".insteadOf", from},
+					[2]string{"url." + target + ".pushInsteadOf", from})
+			}
 		}
 	}
 	return settings, nil
+}
+
+// originHostSpelling returns host as origin spells it (e.g. "Foo.ghe.com"), or "".
+func originHostSpelling(host string) string {
+	r := originURL()
+	if !strings.EqualFold(remoteHost(r), host) {
+		return ""
+	}
+	if i := strings.Index(strings.ToLower(r), strings.ToLower(host)); i >= 0 {
+		return r[i : i+len(host)]
+	}
+	return ""
 }
 
 func execAs(c *client, argv []string) error {
@@ -295,12 +317,17 @@ func originRepo(host string) (string, string) {
 // originHost returns the lowercased host of the origin remote, or "".
 func originHost() string { return remoteHost(originURL()) }
 
-// remoteHost returns the host of an https, ssh:// or scp-style (git@host:path) remote.
+// remoteHost returns the lowercased host of an https, ssh:// or scp-style
+// (git@host:path) remote. An HTTP(S) port is kept, since it is part of the GitHub
+// host (as in git credential requests); an SSH port is not.
 func remoteHost(remote string) string {
 	if strings.Contains(remote, "://") {
 		u, err := url.Parse(remote)
 		if err != nil {
 			return ""
+		}
+		if u.Scheme == "https" || u.Scheme == "http" {
+			return strings.ToLower(u.Host)
 		}
 		return strings.ToLower(u.Hostname())
 	}
@@ -315,22 +342,21 @@ func remoteHost(remote string) string {
 	return strings.ToLower(h)
 }
 
+// parseRemote returns owner/repo of an https, ssh:// or scp-style remote on host.
+// Host names match case-insensitively.
 func parseRemote(host, remote string) (string, string) {
-	for _, prefix := range []string{
-		"git@" + host + ":",
-		"ssh://git@" + host + "/",
-		"https://" + host + "/",
-		"http://" + host + "/",
-	} {
-		if rest, ok := strings.CutPrefix(remote, prefix); ok {
-			return splitRepoPath(rest)
+	if remote == "" || !strings.EqualFold(remoteHost(remote), host) {
+		return "", ""
+	}
+	if strings.Contains(remote, "://") {
+		u, err := url.Parse(remote)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
+			return "", ""
 		}
+		return splitRepoPath(u.Path)
 	}
-	// https://user@host/owner/repo
-	if i := strings.Index(remote, "@"+host+"/"); i >= 0 && strings.HasPrefix(remote, "https://") {
-		return splitRepoPath(remote[i+len(host)+2:])
-	}
-	return "", ""
+	_, p, _ := strings.Cut(remote, ":")
+	return splitRepoPath(p)
 }
 
 func splitRepoPath(p string) (string, string) {

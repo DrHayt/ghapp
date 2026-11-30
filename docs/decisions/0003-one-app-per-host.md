@@ -19,6 +19,9 @@ working. The host is chosen in this order:
 3. the `origin` remote's host, if an app is configured for it;
 4. the top-level app's host.
 
+Without a `hosts` map, `GHAPP_HOST` still moves the single app, as before. With a
+`hosts` map, it only selects one. Host names match case-insensitively. An HTTPS
+port is part of the host (`ghe.example:8443`), as it is in git credential requests.
 An explicitly named host with no app is an error. The credential helper ignores
 it, so git can fall back to other helpers. When `api_url` isn't set it's derived
 from the host: `api.<host>` for `*.ghe.com`, `/api/v3` for Enterprise Server.

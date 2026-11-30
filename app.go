@@ -67,8 +67,10 @@ func loadConfig(host string) (*Config, error) {
 	top := f
 	top.Hosts = nil
 	top.Host = strings.ToLower(top.Host)
-	if _, ok := hosts[envHost]; envHost != "" && !ok {
-		top.Host = envHost // the top-level app lives on GHAPP_HOST
+	if envHost != "" && len(hosts) == 0 {
+		// Single-app configs predate hosts: GHAPP_HOST moves that app (e.g. to an
+		// Enterprise Server). With hosts, it only selects, and unknown hosts are refused.
+		top.Host = envHost
 	}
 	if top.Host == "" {
 		top.Host = "github.com"
