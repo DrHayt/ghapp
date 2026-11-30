@@ -284,6 +284,10 @@ func (c *client) installationToken(owner, repo string) (*token, error) {
 	if err != nil {
 		return nil, err
 	}
+	return c.tokenFor(id)
+}
+
+func (c *client) tokenFor(id string) (*token, error) {
 	cachePath := c.tokenCache(id)
 	var t token
 	if readCache(cachePath, &t) && t.ExpiresAt.After(c.now().Add(5*time.Minute)) {
@@ -298,6 +302,41 @@ func (c *client) installationToken(owner, repo string) (*token, error) {
 	}
 	writeCache(cachePath, t)
 	return &t, nil
+}
+
+// anyInstallationToken returns a token for the configured installation, else the
+// origin repo's (usually cached already), else the app's first active one. Any
+// installation token may read public user profiles.
+func (c *client) anyInstallationToken() (*token, error) {
+	if c.cfg.InstallationID != "" {
+		return c.installationToken("", "")
+	}
+	if owner, repo := originRepo(c.cfg.Host); owner != "" {
+		if t, err := c.installationToken(owner, repo); err == nil {
+			return t, nil
+		} // e.g. the app isn't installed on this repo: try its other installations
+	}
+	j, err := c.jwt()
+	if err != nil {
+		return nil, err
+	}
+	for page := 1; ; page++ {
+		var insts []struct {
+			ID          int64      `json:"id"`
+			SuspendedAt *time.Time `json:"suspended_at"`
+		}
+		if err := c.do("GET", fmt.Sprintf("/app/installations?per_page=100&page=%d", page), j, nil, &insts); err != nil {
+			return nil, err
+		}
+		for _, in := range insts {
+			if in.SuspendedAt == nil {
+				return c.tokenFor(strconv.FormatInt(in.ID, 10))
+			}
+		}
+		if len(insts) < 100 {
+			return nil, errors.New("ghapp: the app has no active installations; install it on a repository first")
+		}
+	}
 }
 
 type identity struct {
@@ -323,10 +362,15 @@ func (c *client) botIdentity() (*identity, error) {
 		return nil, err
 	}
 	login := app.Slug + "[bot]"
+	// GHE.com rejects anonymous API calls, so look the bot up with a token.
+	t, err := c.anyInstallationToken()
+	if err != nil {
+		return nil, err
+	}
 	var user struct {
 		ID int64 `json:"id"`
 	}
-	if err := c.do("GET", "/users/"+url.PathEscape(login), "", nil, &user); err != nil {
+	if err := c.do("GET", "/users/"+url.PathEscape(login), t.Token, nil, &user); err != nil {
 		return nil, err
 	}
 	id = identity{Name: login, Email: fmt.Sprintf("%d+%s@users.noreply.%s", user.ID, login, c.cfg.Host)}
