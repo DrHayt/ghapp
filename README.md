@@ -54,8 +54,37 @@ ghapp whoami        # → drhayt-agent[bot] <123+drhayt-agent[bot]@users.noreply
 ```
 
 Environment variables override the file: `GHAPP_APP_ID`, `GHAPP_PRIVATE_KEY_PATH`,
-`GHAPP_INSTALLATION_ID` (skip the per-repo lookup), `GHAPP_API_URL` + `GHAPP_HOST`
-(GitHub Enterprise Server), `GHAPP_CONFIG` (alternate config path).
+`GHAPP_INSTALLATION_ID` (skip the per-repo lookup), `GHAPP_API_URL`, `GHAPP_HOST`
+(pick a host, see below), `GHAPP_CONFIG` (alternate config path).
+
+### Several hosts (GHE.com, Enterprise Server)
+
+An app only works on the GitHub instance it was created on. For each GHE.com tenant
+or Enterprise Server, create an app there, as in step 1, and add it under `hosts`:
+
+```json
+{
+  "app_id": "123456", "private_key_path": "~/.config/ghapp/key.pem",
+  "hosts": {
+    "foo.ghe.com": { "app_id": "42", "private_key_path": "~/.config/ghapp/foo-ghe.pem" }
+  }
+}
+```
+
+The top-level app is the default, normally for github.com.
+
+**How the app is chosen.** ghapp follows the repo you're in. In a clone whose `origin`
+is on `foo.ghe.com`, `exec`, `setup-git`, `read` and `doctor` all use that host's
+app and key. The credential helper picks the app from the host git asks about.
+
+**Outside a clone**, name the host:
+- `ghapp read pr foo.ghe.com/OWNER/REPO 12` or `ghapp token foo.ghe.com/OWNER/REPO`;
+- or set `GHAPP_HOST=foo.ghe.com`.
+
+**API URL.** It's derived when unset: `https://api.foo.ghe.com` for GHE.com and
+`https://HOST/api/v3` for Enterprise Server. Set `api_url` to override it.
+
+**Unknown hosts.** A host with no app is refused rather than given another host's key.
 
 ## 3. Use it
 
@@ -120,3 +149,7 @@ Other agents work the same way: run their git/gh calls through `ghapp exec --`, 
 - Commits are **not signed**, so GitHub won't show them as "Verified". Branches that require
   signed commits will reject the push. See [ADR 0001](docs/decisions/0001-inject-app-token-into-stock-git-and-gh.md).
 - The app can only reach repos it is installed on, with the permissions you granted. That's the point.
+- One `exec` acts for one host: the one `origin` is on. Git traffic to a second host in
+  the same command isn't routed through ghapp. See [ADR 0003](docs/decisions/0003-one-app-per-host.md).
+- On GHE.com, the bot's commit email (`ID+slug[bot]@users.noreply.SUBDOMAIN.ghe.com`)
+  follows the github.com pattern and hasn't been confirmed against a live tenant.
