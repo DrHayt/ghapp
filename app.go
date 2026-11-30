@@ -22,15 +22,21 @@ import (
 	"time"
 )
 
-// Config identifies the GitHub App. Values come from ~/.config/ghapp/config.json,
-// overridden by GHAPP_* environment variables.
+// Config identifies the GitHub App for one host. Values come from
+// ~/.config/ghapp/config.json, overridden by GHAPP_* environment variables.
 type Config struct {
 	AppID          string `json:"app_id"`           // numeric App ID or Client ID
 	PrivateKeyPath string `json:"private_key_path"` // PEM downloaded from the App settings page
 	InstallationID string `json:"installation_id"`  // optional; otherwise looked up per repo
-	APIURL         string `json:"api_url"`          // optional; for GitHub Enterprise Server
+	APIURL         string `json:"api_url"`          // optional; derived from the host
 	Host           string `json:"host"`             // optional git host, default github.com
+	// Hosts holds a separate app per host, such as a GHE.com tenant ("foo.ghe.com").
+	// An app on one GitHub instance can't act on another, so each needs its own key.
+	Hosts map[string]Config `json:"hosts,omitempty"`
 }
+
+// errNoApp means no app is configured for the requested host.
+var errNoApp = errors.New("ghapp: no app configured for")
 
 func configPath() string {
 	if p := os.Getenv("GHAPP_CONFIG"); p != "" {
@@ -40,40 +46,92 @@ func configPath() string {
 	return filepath.Join(home, ".config", "ghapp", "config.json")
 }
 
-func loadConfig() (*Config, error) {
-	c := &Config{}
+// DECISION: pick the app by host (see docs/decisions/0003-one-app-per-host.md).
+// loadConfig returns the app for host. With host "", it uses GHAPP_HOST, then the
+// origin remote's host if an app is configured for it, then the top-level app.
+func loadConfig(host string) (*Config, error) {
+	var f Config
 	path := configPath()
 	if b, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(b, c); err != nil {
+		if err := json.Unmarshal(b, &f); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", path, err)
 		}
 	}
+	hosts := map[string]Config{}
+	for h, c := range f.Hosts {
+		h = strings.ToLower(h)
+		c.Host, c.Hosts = h, nil
+		hosts[h] = c
+	}
+	envHost := strings.ToLower(os.Getenv("GHAPP_HOST"))
+	top := f
+	top.Hosts = nil
+	top.Host = strings.ToLower(top.Host)
+	if envHost != "" && len(hosts) == 0 {
+		// Single-app configs predate hosts: GHAPP_HOST moves that app (e.g. to an
+		// Enterprise Server). With hosts, it only selects, and unknown hosts are refused.
+		top.Host = envHost
+	}
+	if top.Host == "" {
+		top.Host = "github.com"
+	}
+	apps := map[string]Config{top.Host: top}
+	for h, c := range hosts {
+		apps[h] = c // a hosts entry beats the top-level app
+	}
+	host = strings.ToLower(host)
+	if host == "" {
+		host = envHost
+	}
+	if host == "" {
+		if h := originHost(); h != "" {
+			if _, ok := apps[h]; ok {
+				host = h
+			}
+		}
+	}
+	if host == "" {
+		host = top.Host
+	}
+	app, ok := apps[host]
+	if !ok {
+		return nil, fmt.Errorf("%w %s; add it under \"hosts\" in %s", errNoApp, host, path)
+	}
+	c := &app
 	for env, dst := range map[string]*string{
 		"GHAPP_APP_ID":           &c.AppID,
 		"GHAPP_PRIVATE_KEY_PATH": &c.PrivateKeyPath,
 		"GHAPP_INSTALLATION_ID":  &c.InstallationID,
 		"GHAPP_API_URL":          &c.APIURL,
-		"GHAPP_HOST":             &c.Host,
 	} {
 		if v := os.Getenv(env); v != "" {
 			*dst = v
 		}
 	}
 	if c.APIURL == "" {
-		c.APIURL = "https://api.github.com"
+		c.APIURL = apiURL(c.Host)
 	}
 	c.APIURL = strings.TrimRight(c.APIURL, "/")
-	if c.Host == "" {
-		c.Host = "github.com"
-	}
 	if c.AppID == "" || c.PrivateKeyPath == "" {
-		return nil, fmt.Errorf("ghapp: app_id and private_key_path must be set in %s or via GHAPP_APP_ID / GHAPP_PRIVATE_KEY_PATH", path)
+		return nil, fmt.Errorf("ghapp: app_id and private_key_path must be set for %s in %s or via GHAPP_APP_ID / GHAPP_PRIVATE_KEY_PATH", c.Host, path)
 	}
 	if strings.HasPrefix(c.PrivateKeyPath, "~/") {
 		home, _ := os.UserHomeDir()
 		c.PrivateKeyPath = filepath.Join(home, c.PrivateKeyPath[2:])
 	}
 	return c, nil
+}
+
+// apiURL is the REST endpoint for a host: GHE.com tenants use api.<host>,
+// GitHub Enterprise Server uses /api/v3.
+func apiURL(host string) string {
+	switch {
+	case host == "github.com":
+		return "https://api.github.com"
+	case strings.HasSuffix(host, ".ghe.com"):
+		return "https://api." + host
+	}
+	return "https://" + host + "/api/v3"
 }
 
 func loadKey(path string) (*rsa.PrivateKey, error) {
@@ -217,7 +275,7 @@ type token struct {
 }
 
 func (c *client) tokenCache(id string) string {
-	return filepath.Join(c.cacheDir, "token-"+c.cfg.AppID+"-"+id+".json")
+	return filepath.Join(c.cacheDir, "token-"+c.cfg.Host+"-"+c.cfg.AppID+"-"+id+".json")
 }
 
 // installationToken returns a cached token if it has >5 minutes left, else mints one.
@@ -249,7 +307,7 @@ type identity struct {
 
 // botIdentity returns the "<slug>[bot]" name and noreply email GitHub attributes to the App.
 func (c *client) botIdentity() (*identity, error) {
-	cachePath := filepath.Join(c.cacheDir, "identity-"+c.cfg.AppID+".json")
+	cachePath := filepath.Join(c.cacheDir, "identity-"+c.cfg.Host+"-"+c.cfg.AppID+".json")
 	var id identity
 	if readCache(cachePath, &id) && id.Name != "" {
 		return &id, nil

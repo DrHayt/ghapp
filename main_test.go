@@ -61,6 +61,10 @@ func TestParseRemote(t *testing.T) {
 		"https://x-access-token@github.com/o/r":   "o/r",
 		"https://gitlab.com/DrHayt/ghapp.git":     "/",
 		"git@github.example.com:DrHayt/ghapp.git": "/",
+		"https://GitHub.com/DrHayt/ghapp":         "DrHayt/ghapp",
+		"git@GITHUB.COM:DrHayt/ghapp.git":         "DrHayt/ghapp",
+		"git://github.com/DrHayt/ghapp.git":       "/",
+		"https://github.com:8443/DrHayt/ghapp":    "/",
 	} {
 		o, r := parseRemote("github.com", in)
 		if got := o + "/" + r; got != want {
@@ -69,16 +73,28 @@ func TestParseRemote(t *testing.T) {
 	}
 }
 
-// fakeGitHub serves the four endpoints ghapp uses and counts token mints.
-func fakeGitHub(t *testing.T, pub *rsa.PublicKey, mints *atomic.Int32) *httptest.Server {
+// fakeGitHub serves the four endpoints ghapp uses and counts token mints. Each app ID
+// must sign with its own key; app 123 gets token ghs_fake, others ghs_app<id>.
+func fakeGitHub(t *testing.T, keys map[string]*rsa.PublicKey, mints *atomic.Int32) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		iss := ""
 		authJWT := func() bool {
 			tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if !ok {
+			parts := strings.Split(tok, ".")
+			if !ok || len(parts) != 3 {
 				http.Error(w, "no auth", 401)
 				return false
 			}
+			b, _ := base64.RawURLEncoding.DecodeString(parts[1])
+			var claims struct{ Iss string }
+			_ = json.Unmarshal(b, &claims)
+			pub := keys[claims.Iss]
+			if pub == nil {
+				http.Error(w, "unknown app "+claims.Iss, 401)
+				return false
+			}
 			verifyJWT(t, tok, pub)
+			iss = claims.Iss
 			return true
 		}
 		switch {
@@ -90,7 +106,11 @@ func fakeGitHub(t *testing.T, pub *rsa.PublicKey, mints *atomic.Int32) *httptest
 			if authJWT() {
 				mints.Add(1)
 				exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-				w.Write([]byte(`{"token":"ghs_fake","expires_at":"` + exp + `"}`))
+				tok := "ghs_fake"
+				if iss != "123" {
+					tok = "ghs_app" + iss
+				}
+				w.Write([]byte(`{"token":"` + tok + `","expires_at":"` + exp + `"}`))
 			}
 		case r.Method == "GET" && r.URL.Path == "/app":
 			if authJWT() {
@@ -121,7 +141,10 @@ func TestEndToEnd(t *testing.T) {
 	os.WriteFile(keyPath, pemBytes, 0o600)
 
 	var mints atomic.Int32
-	srv := fakeGitHub(t, &key.PublicKey, &mints)
+	key2, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key2Path := filepath.Join(tmp, "key2.pem")
+	os.WriteFile(key2Path, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key2)}), 0o600)
+	srv := fakeGitHub(t, map[string]*rsa.PublicKey{"123": &key.PublicKey, "456": &key2.PublicKey}, &mints)
 	defer srv.Close()
 
 	repo := filepath.Join(tmp, "repo")
@@ -416,6 +439,84 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("tokens are cached", func(t *testing.T) {
 		if n := mints.Load(); n != 1 {
 			t.Fatalf("minted %d tokens, want 1", n)
+		}
+	})
+	t.Run("each host uses its own app and key", func(t *testing.T) {
+		cfg := filepath.Join(home, "hosts.json")
+		b, _ := json.Marshal(map[string]any{
+			"app_id": "123", "private_key_path": keyPath, "api_url": srv.URL,
+			"hosts": map[string]any{"Foo.GHE.com": map[string]string{"app_id": "456", "private_key_path": key2Path, "api_url": srv.URL}},
+		})
+		os.WriteFile(cfg, b, 0o600)
+		saved := env
+		defer func() { env = saved }()
+		env = nil
+		for _, kv := range saved {
+			if !strings.HasPrefix(kv, "GHAPP_") {
+				env = append(env, kv)
+			}
+		}
+		env = append(env, "GHAPP_CONFIG="+cfg)
+		cred := func(host string) string {
+			return run("protocol=https\nhost="+host+"\npath=acme/widgets.git\n\n", bin, "git-credential", "get")
+		}
+		ghe, gh := "username=x-access-token\npassword=ghs_app456", "username=x-access-token\npassword=ghs_fake"
+
+		// Origin on github.com selects the top-level app.
+		if got := run("", bin, "exec", "--", "sh", "-c", `echo "$GH_TOKEN|$GH_HOST"`); got != "ghs_fake|" {
+			t.Errorf("github.com origin: %q", got)
+		}
+		// Origin on a GHE.com tenant selects that host's app and key.
+		run("", "git", "remote", "set-url", "origin", "git@foo.ghe.com:acme/widgets.git")
+		defer run("", "git", "remote", "set-url", "origin", "git@github.com:acme/widgets.git")
+		got := run("", bin, "exec", "--", "sh", "-c", `echo "$GH_TOKEN|$GH_HOST|$GH_ENTERPRISE_TOKEN|$GIT_AUTHOR_EMAIL"`)
+		if want := "ghs_app456|foo.ghe.com|ghs_app456|99+my-agent[bot]@users.noreply.foo.ghe.com"; got != want {
+			t.Errorf("ghe origin: got %q, want %q", got, want)
+		}
+		if got := run("", bin, "exec", "--", "git", "remote", "get-url", "--push", "origin"); got != "https://foo.ghe.com/acme/widgets.git" {
+			t.Errorf("ghe push url = %q", got)
+		}
+		// Hosts match case-insensitively, and rewrites cover origin's spelling.
+		for _, remote := range []string{"git@Foo.GHE.com:acme/widgets.git", "https://FOO.ghe.com/acme/widgets.git"} {
+			run("", "git", "remote", "set-url", "origin", remote)
+			if got := run("", bin, "exec", "--", "sh", "-c", `echo "$GH_TOKEN"`); got != "ghs_app456" {
+				t.Errorf("%s: token %q", remote, got)
+			}
+			if got := run("", bin, "exec", "--", "git", "remote", "get-url", "--push", "origin"); got != "https://foo.ghe.com/acme/widgets.git" {
+				t.Errorf("%s: push url = %q", remote, got)
+			}
+		}
+		run("", "git", "remote", "set-url", "origin", "git@foo.ghe.com:acme/widgets.git")
+		// The credential helper picks the app from the host git asks about.
+		if got := cred("foo.ghe.com"); got != ghe {
+			t.Errorf("ghe credential = %q", got)
+		}
+		if got := cred("github.com"); got != gh {
+			t.Errorf("github.com credential = %q", got)
+		}
+		if got := cred("gitlab.com"); got != "" {
+			t.Errorf("unconfigured host got a credential: %q", got)
+		}
+		// host/owner/repo arguments override origin; unknown hosts are refused.
+		if got := run("", bin, "token", "github.com/acme/widgets"); got != "ghs_fake" {
+			t.Errorf("token github.com/... = %q", got)
+		}
+		if got := run("", bin, "token", "acme/widgets"); got != "ghs_app456" {
+			t.Errorf("token without host in a ghe clone = %q", got)
+		}
+		cmd := exec.Command(bin, "token", "bar.ghe.com/acme/widgets")
+		cmd.Dir, cmd.Env = repo, env
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "no app configured for bar.ghe.com") {
+			t.Errorf("unknown host: err=%v out=%s", err, out)
+		}
+		// setup-git routes the ghe host through the helper, which picks the ghe app.
+		run("", bin, "setup-git")
+		defer run("", bin, "setup-git", "--undo")
+		if got := run("", "git", "config", "--get-all", "credential.https://foo.ghe.com.helper"); !strings.Contains(got, "git-credential") {
+			t.Errorf("ghe helper = %q", got)
+		}
+		if got := run("protocol=https\nhost=foo.ghe.com\npath=acme/widgets.git\n\n", "git", "credential", "fill"); !strings.Contains(got, "password=ghs_app456") {
+			t.Errorf("git credential fill on ghe = %q", got)
 		}
 	})
 }

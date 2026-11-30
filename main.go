@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -19,17 +20,20 @@ const usage = `ghapp — act as a GitHub App for git and gh
 Usage:
   ghapp exec -- <cmd> [args...]   run cmd with the app's token and bot identity
                                   (e.g. ghapp exec -- git push; ghapp exec -- gh pr create)
-  ghapp read <resource> <owner>/<repo> [number|ref]
+  ghapp read <resource> [host/]<owner>/<repo> [number|ref]
                                   fetch PR, issue, or CI data; GET only, read-only token
-  ghapp doctor [owner/repo]       list granted and missing app permissions
+  ghapp doctor [[host/]owner/repo]
+                                  list granted and missing app permissions
   ghapp setup-git [--undo]        make plain git in this repo commit/push as the app
-  ghapp token [owner/repo]        print an installation token
+  ghapp token [[host/]owner/repo] print an installation token
   ghapp whoami                    print the app's bot name and email
   ghapp git-credential get        git credential helper (used by exec/setup-git)
 
 Config: ~/.config/ghapp/config.json {"app_id": "...", "private_key_path": "..."}
         or GHAPP_APP_ID / GHAPP_PRIVATE_KEY_PATH (optional GHAPP_INSTALLATION_ID,
-        GHAPP_API_URL, GHAPP_HOST, GHAPP_CONFIG).
+        GHAPP_API_URL, GHAPP_HOST, GHAPP_CONFIG). Apps for other hosts go under
+        "hosts": {"foo.ghe.com": {"app_id": "...", "private_key_path": "..."}};
+        the host comes from the argument, GHAPP_HOST, or the origin remote.
 `
 
 func main() {
@@ -48,7 +52,37 @@ func run(args []string) error {
 		fmt.Print(usage)
 		return nil
 	}
-	cfg, err := loadConfig()
+	// The host picks the app: [host/]owner/repo arguments name it, git passes it
+	// to the credential helper, and otherwise loadConfig follows origin.
+	host := ""
+	switch args[0] {
+	case "token", "doctor":
+		if len(args) > 1 {
+			host, args[1] = cutHost(args[1])
+		}
+	case "read":
+		if len(args) > 2 {
+			host, args[2] = cutHost(args[2])
+		}
+	case "git-credential":
+		if len(args) < 2 || args[1] != "get" {
+			return nil // store/erase: tokens are cached by ghapp itself
+		}
+		attrs := credentialAttrs(os.Stdin)
+		cfg, err := loadConfig(attrs["host"])
+		if errors.Is(err, errNoApp) || attrs["host"] == "" {
+			return nil // not ours; let git try other helpers or prompt
+		}
+		if err != nil {
+			return err
+		}
+		c, err := newClient(cfg)
+		if err != nil {
+			return err
+		}
+		return credentialGet(c, attrs, os.Stdout)
+	}
+	cfg, err := loadConfig(host)
 	if err != nil {
 		return err
 	}
@@ -75,11 +109,6 @@ func run(args []string) error {
 		}
 		fmt.Printf("%s <%s>\n", id.Name, id.Email)
 		return nil
-	case "git-credential":
-		if len(args) < 2 || args[1] != "get" {
-			return nil // store/erase: tokens are cached by ghapp itself
-		}
-		return credentialGet(c, os.Stdin, os.Stdout)
 	case "exec":
 		cmd := args[1:]
 		if len(cmd) > 0 && cmd[0] == "--" {
@@ -103,8 +132,17 @@ func run(args []string) error {
 	return fmt.Errorf("ghapp: unknown command %q\n\n%s", args[0], usage)
 }
 
-// credentialGet implements the `get` action of git's credential helper protocol.
-func credentialGet(c *client, in io.Reader, out io.Writer) error {
+// cutHost splits "host/owner/repo" into host and "owner/repo"; "owner/repo" has no host.
+func cutHost(arg string) (string, string) {
+	if strings.Count(arg, "/") == 2 {
+		host, rest, _ := strings.Cut(arg, "/")
+		return host, rest
+	}
+	return "", arg
+}
+
+// credentialAttrs reads the key=value request of git's credential helper protocol.
+func credentialAttrs(in io.Reader) map[string]string {
 	attrs := map[string]string{}
 	sc := bufio.NewScanner(in)
 	for sc.Scan() {
@@ -114,7 +152,12 @@ func credentialGet(c *client, in io.Reader, out io.Writer) error {
 		}
 		attrs[k] = v
 	}
-	if attrs["host"] != c.cfg.Host {
+	return attrs
+}
+
+// credentialGet implements the `get` action of git's credential helper protocol.
+func credentialGet(c *client, attrs map[string]string, out io.Writer) error {
+	if !strings.EqualFold(attrs["host"], c.cfg.Host) {
 		return nil // not ours; let git try other helpers or prompt
 	}
 	owner, repo := splitRepoPath(attrs["path"])
@@ -151,21 +194,43 @@ func gitSettings(c *client) ([][2]string, error) {
 		{"credential." + base + ".helper", ""},
 		{"credential." + base + ".helper", "!'" + strings.ReplaceAll(self, "'", `'\''`) + "' git-credential"},
 		{"credential." + base + ".useHttpPath", "true"},
-		{"url." + base + "/.insteadOf", "git@" + c.cfg.Host + ":"},
-		{"url." + base + "/.insteadOf", "ssh://git@" + c.cfg.Host + "/"},
+	}
+	// insteadOf matches case-sensitively, so also cover origin's spelling of the host.
+	spellings := []string{c.cfg.Host}
+	if s := originHostSpelling(c.cfg.Host); s != "" && s != c.cfg.Host {
+		spellings = append(spellings, s)
+	}
+	for _, h := range spellings {
+		settings = append(settings,
+			[2]string{"url." + base + "/.insteadOf", "git@" + h + ":"},
+			[2]string{"url." + base + "/.insteadOf", "ssh://git@" + h + "/"})
 	}
 	// The human may rewrite https://host/ to SSH globally. Git prefers the longest
 	// match, so rules that include the owner win. pushInsteadOf beats insteadOf on
 	// push, so it needs the same rules.
 	if owner, _ := originRepo(c.cfg.Host); owner != "" {
 		target := base + "/" + owner + "/"
-		for _, from := range []string{target, "git@" + c.cfg.Host + ":" + owner + "/", "ssh://git@" + c.cfg.Host + "/" + owner + "/"} {
-			settings = append(settings,
-				[2]string{"url." + target + ".insteadOf", from},
-				[2]string{"url." + target + ".pushInsteadOf", from})
+		for _, h := range spellings {
+			for _, from := range []string{"https://" + h + "/" + owner + "/", "git@" + h + ":" + owner + "/", "ssh://git@" + h + "/" + owner + "/"} {
+				settings = append(settings,
+					[2]string{"url." + target + ".insteadOf", from},
+					[2]string{"url." + target + ".pushInsteadOf", from})
+			}
 		}
 	}
 	return settings, nil
+}
+
+// originHostSpelling returns host as origin spells it (e.g. "Foo.ghe.com"), or "".
+func originHostSpelling(host string) string {
+	r := originURL()
+	if !strings.EqualFold(remoteHost(r), host) {
+		return ""
+	}
+	if i := strings.Index(strings.ToLower(r), strings.ToLower(host)); i >= 0 {
+		return r[i : i+len(host)]
+	}
+	return ""
 }
 
 func execAs(c *client, argv []string) error {
@@ -236,31 +301,62 @@ func (w *tailWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// originRepo returns owner/repo of the current directory's origin remote, if it is on host.
-func originRepo(host string) (string, string) {
+func originURL() string {
 	out, err := exec.Command("git", "remote", "get-url", "origin").Output()
 	if err != nil {
-		return "", ""
+		return ""
 	}
-	return parseRemote(host, strings.TrimSpace(string(out)))
+	return strings.TrimSpace(string(out))
 }
 
-func parseRemote(host, remote string) (string, string) {
-	for _, prefix := range []string{
-		"git@" + host + ":",
-		"ssh://git@" + host + "/",
-		"https://" + host + "/",
-		"http://" + host + "/",
-	} {
-		if rest, ok := strings.CutPrefix(remote, prefix); ok {
-			return splitRepoPath(rest)
+// originRepo returns owner/repo of the current directory's origin remote, if it is on host.
+func originRepo(host string) (string, string) {
+	return parseRemote(host, originURL())
+}
+
+// originHost returns the lowercased host of the origin remote, or "".
+func originHost() string { return remoteHost(originURL()) }
+
+// remoteHost returns the lowercased host of an https, ssh:// or scp-style
+// (git@host:path) remote. An HTTP(S) port is kept, since it is part of the GitHub
+// host (as in git credential requests); an SSH port is not.
+func remoteHost(remote string) string {
+	if strings.Contains(remote, "://") {
+		u, err := url.Parse(remote)
+		if err != nil {
+			return ""
 		}
+		if u.Scheme == "https" || u.Scheme == "http" {
+			return strings.ToLower(u.Host)
+		}
+		return strings.ToLower(u.Hostname())
 	}
-	// https://user@host/owner/repo
-	if i := strings.Index(remote, "@"+host+"/"); i >= 0 && strings.HasPrefix(remote, "https://") {
-		return splitRepoPath(remote[i+len(host)+2:])
+	addr, _, ok := strings.Cut(remote, ":")
+	if !ok || strings.Contains(addr, "/") {
+		return "" // a local path
 	}
-	return "", ""
+	_, h, found := strings.Cut(addr, "@")
+	if !found {
+		h = addr
+	}
+	return strings.ToLower(h)
+}
+
+// parseRemote returns owner/repo of an https, ssh:// or scp-style remote on host.
+// Host names match case-insensitively.
+func parseRemote(host, remote string) (string, string) {
+	if remote == "" || !strings.EqualFold(remoteHost(remote), host) {
+		return "", ""
+	}
+	if strings.Contains(remote, "://") {
+		u, err := url.Parse(remote)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
+			return "", ""
+		}
+		return splitRepoPath(u.Path)
+	}
+	_, p, _ := strings.Cut(remote, ":")
+	return splitRepoPath(p)
 }
 
 func splitRepoPath(p string) (string, string) {
