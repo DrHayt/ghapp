@@ -284,6 +284,10 @@ func (c *client) installationToken(owner, repo string) (*token, error) {
 	if err != nil {
 		return nil, err
 	}
+	return c.tokenFor(id)
+}
+
+func (c *client) tokenFor(id string) (*token, error) {
 	cachePath := c.tokenCache(id)
 	var t token
 	if readCache(cachePath, &t) && t.ExpiresAt.After(c.now().Add(5*time.Minute)) {
@@ -298,6 +302,29 @@ func (c *client) installationToken(owner, repo string) (*token, error) {
 	}
 	writeCache(cachePath, t)
 	return &t, nil
+}
+
+// anyInstallationToken returns a token for the origin repo's installation (usually
+// cached already) or, outside a clone, for the app's first installation. Any
+// installation token may read public user profiles.
+func (c *client) anyInstallationToken() (*token, error) {
+	if owner, repo := originRepo(c.cfg.Host); owner != "" || c.cfg.InstallationID != "" {
+		return c.installationToken(owner, repo)
+	}
+	j, err := c.jwt()
+	if err != nil {
+		return nil, err
+	}
+	var insts []struct {
+		ID int64 `json:"id"`
+	}
+	if err := c.do("GET", "/app/installations?per_page=1", j, nil, &insts); err != nil {
+		return nil, err
+	}
+	if len(insts) == 0 {
+		return nil, errors.New("ghapp: the app has no installations; install it on a repository first")
+	}
+	return c.tokenFor(strconv.FormatInt(insts[0].ID, 10))
 }
 
 type identity struct {
@@ -323,10 +350,15 @@ func (c *client) botIdentity() (*identity, error) {
 		return nil, err
 	}
 	login := app.Slug + "[bot]"
+	// GHE.com rejects anonymous API calls, so look the bot up with a token.
+	t, err := c.anyInstallationToken()
+	if err != nil {
+		return nil, err
+	}
 	var user struct {
 		ID int64 `json:"id"`
 	}
-	if err := c.do("GET", "/users/"+url.PathEscape(login), "", nil, &user); err != nil {
+	if err := c.do("GET", "/users/"+url.PathEscape(login), t.Token, nil, &user); err != nil {
 		return nil, err
 	}
 	id = identity{Name: login, Email: fmt.Sprintf("%d+%s@users.noreply.%s", user.ID, login, c.cfg.Host)}

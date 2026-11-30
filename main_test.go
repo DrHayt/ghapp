@@ -117,7 +117,16 @@ func fakeGitHub(t *testing.T, keys map[string]*rsa.PublicKey, mints *atomic.Int3
 				w.Write([]byte(`{"slug":"my-agent"}`))
 			}
 		case r.Method == "GET" && r.URL.Path == "/users/my-agent[bot]":
+			// Like GHE.com, which rejects anonymous API calls with 401.
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ghs_") {
+				http.Error(w, `{"message":"Must authenticate to access this API."}`, 401)
+				return
+			}
 			w.Write([]byte(`{"id":99}`))
+		case r.Method == "GET" && r.URL.Path == "/app/installations":
+			if authJWT() {
+				w.Write([]byte(`[{"id":42}]`))
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -439,6 +448,15 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("tokens are cached", func(t *testing.T) {
 		if n := mints.Load(); n != 1 {
 			t.Fatalf("minted %d tokens, want 1", n)
+		}
+	})
+	t.Run("whoami outside a clone authenticates the bot lookup", func(t *testing.T) {
+		os.RemoveAll(filepath.Join(home, "cache"))
+		cmd := exec.Command(bin, "whoami")
+		cmd.Dir, cmd.Env = home, env
+		out, err := cmd.CombinedOutput()
+		if want := "my-agent[bot] <99+my-agent[bot]@users.noreply.github.com>"; err != nil || strings.TrimSpace(string(out)) != want {
+			t.Errorf("whoami: err=%v out=%s", err, out)
 		}
 	})
 	t.Run("each host uses its own app and key", func(t *testing.T) {
