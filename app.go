@@ -304,27 +304,39 @@ func (c *client) tokenFor(id string) (*token, error) {
 	return &t, nil
 }
 
-// anyInstallationToken returns a token for the origin repo's installation (usually
-// cached already) or, outside a clone, for the app's first installation. Any
+// anyInstallationToken returns a token for the configured installation, else the
+// origin repo's (usually cached already), else the app's first active one. Any
 // installation token may read public user profiles.
 func (c *client) anyInstallationToken() (*token, error) {
-	if owner, repo := originRepo(c.cfg.Host); owner != "" || c.cfg.InstallationID != "" {
-		return c.installationToken(owner, repo)
+	if c.cfg.InstallationID != "" {
+		return c.installationToken("", "")
+	}
+	if owner, repo := originRepo(c.cfg.Host); owner != "" {
+		if t, err := c.installationToken(owner, repo); err == nil {
+			return t, nil
+		} // e.g. the app isn't installed on this repo: try its other installations
 	}
 	j, err := c.jwt()
 	if err != nil {
 		return nil, err
 	}
-	var insts []struct {
-		ID int64 `json:"id"`
+	for page := 1; ; page++ {
+		var insts []struct {
+			ID          int64      `json:"id"`
+			SuspendedAt *time.Time `json:"suspended_at"`
+		}
+		if err := c.do("GET", fmt.Sprintf("/app/installations?per_page=100&page=%d", page), j, nil, &insts); err != nil {
+			return nil, err
+		}
+		for _, in := range insts {
+			if in.SuspendedAt == nil {
+				return c.tokenFor(strconv.FormatInt(in.ID, 10))
+			}
+		}
+		if len(insts) < 100 {
+			return nil, errors.New("ghapp: the app has no active installations; install it on a repository first")
+		}
 	}
-	if err := c.do("GET", "/app/installations?per_page=1", j, nil, &insts); err != nil {
-		return nil, err
-	}
-	if len(insts) == 0 {
-		return nil, errors.New("ghapp: the app has no installations; install it on a repository first")
-	}
-	return c.tokenFor(strconv.FormatInt(insts[0].ID, 10))
 }
 
 type identity struct {

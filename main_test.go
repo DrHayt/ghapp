@@ -125,7 +125,8 @@ func fakeGitHub(t *testing.T, keys map[string]*rsa.PublicKey, mints *atomic.Int3
 			w.Write([]byte(`{"id":99}`))
 		case r.Method == "GET" && r.URL.Path == "/app/installations":
 			if authJWT() {
-				w.Write([]byte(`[{"id":42}]`))
+				// A suspended installation first: its token can't be minted.
+				w.Write([]byte(`[{"id":7,"suspended_at":"2026-01-01T00:00:00Z"},{"id":42,"suspended_at":null}]`))
 			}
 		default:
 			http.NotFound(w, r)
@@ -450,13 +451,33 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("minted %d tokens, want 1", n)
 		}
 	})
-	t.Run("whoami outside a clone authenticates the bot lookup", func(t *testing.T) {
-		os.RemoveAll(filepath.Join(home, "cache"))
-		cmd := exec.Command(bin, "whoami")
-		cmd.Dir, cmd.Env = home, env
-		out, err := cmd.CombinedOutput()
-		if want := "my-agent[bot] <99+my-agent[bot]@users.noreply.github.com>"; err != nil || strings.TrimSpace(string(out)) != want {
-			t.Errorf("whoami: err=%v out=%s", err, out)
+	t.Run("whoami authenticates the bot lookup with any active installation", func(t *testing.T) {
+		other := filepath.Join(tmp, "other")
+		os.MkdirAll(other, 0o700)
+		for _, args := range [][]string{{"init", "-q"}, {"remote", "add", "origin", "https://github.com/not/installed.git"}} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir, cmd.Env = other, env
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		// Outside a clone, and in a clone of a repo the app isn't installed on.
+		for _, dir := range []string{home, other} {
+			// The cache is under XDG_CACHE_HOME on Linux, ~/Library/Caches on macOS.
+			cached, _ := filepath.Glob(filepath.Join(home, "*", "ghapp", "identity-*"))
+			more, _ := filepath.Glob(filepath.Join(home, "Library", "Caches", "ghapp", "identity-*"))
+			if len(cached)+len(more) == 0 {
+				t.Fatal("no cached identity found to clear")
+			}
+			for _, f := range append(cached, more...) {
+				os.Remove(f)
+			}
+			cmd := exec.Command(bin, "whoami")
+			cmd.Dir, cmd.Env = dir, env
+			out, err := cmd.CombinedOutput()
+			if want := "my-agent[bot] <99+my-agent[bot]@users.noreply.github.com>"; err != nil || strings.TrimSpace(string(out)) != want {
+				t.Errorf("whoami in %s: err=%v out=%s", dir, err, out)
+			}
 		}
 	})
 	t.Run("each host uses its own app and key", func(t *testing.T) {
