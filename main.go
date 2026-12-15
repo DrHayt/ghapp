@@ -20,6 +20,11 @@ const usage = `ghapp — act as a GitHub App for git and gh
 Usage:
   ghapp exec -- <cmd> [args...]   run cmd with the app's token and bot identity
                                   (e.g. ghapp exec -- git push; ghapp exec -- gh pr create)
+  ghapp commit [args...]          git commit as the bot
+  ghapp push                      push the current branch to origin; never the default
+                                  branch, never a force push
+  ghapp pr create|comment|reply   open a pull request, comment, or answer a review
+                                  thread (run "ghapp pr" for the flags)
   ghapp read <resource> [host/]<owner>/<repo> [number|ref]
                                   fetch PR, issue, or CI data; GET only, read-only token
   ghapp doctor [[host/]owner/repo]
@@ -118,6 +123,12 @@ func run(args []string) error {
 			return errors.New("ghapp exec: missing command")
 		}
 		return execAs(c, cmd)
+	case "commit":
+		return commit(c, args[1:])
+	case "push":
+		return pushBranch(c, args[1:])
+	case "pr":
+		return pr(c, args[1:], os.Stdin, os.Stdout)
 	case "read":
 		return read(c, args[1:], os.Stdout)
 	case "doctor":
@@ -239,14 +250,32 @@ func execAs(c *client, argv []string) error {
 	if err != nil {
 		return err
 	}
-	id, err := c.botIdentity()
+	env, err := appEnv(c, t.Token)
 	if err != nil {
 		return err
+	}
+	return runAs(c, argv, env)
+}
+
+func identityEnv(id *identity) []string {
+	return []string{
+		"GIT_AUTHOR_NAME=" + id.Name, "GIT_AUTHOR_EMAIL=" + id.Email,
+		"GIT_COMMITTER_NAME=" + id.Name, "GIT_COMMITTER_EMAIL=" + id.Email,
+	}
+}
+
+// appEnv is the environment that makes git and gh act as the app with tok. The
+// extra git settings come last, so they win.
+func appEnv(c *client, tok string, extra ...[2]string) ([]string, error) {
+	id, err := c.botIdentity()
+	if err != nil {
+		return nil, err
 	}
 	settings, err := gitSettings(c)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	settings = append(settings, extra...)
 	env := os.Environ()
 	n, _ := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT"))
 	for _, kv := range settings {
@@ -258,14 +287,18 @@ func execAs(c *client, argv []string) error {
 	env = append(env,
 		fmt.Sprintf("GIT_CONFIG_COUNT=%d", n),
 		"GIT_SSH_COMMAND="+sshBlocked,
-		"GH_TOKEN="+t.Token,
-		"GITHUB_TOKEN="+t.Token,
-		"GIT_AUTHOR_NAME="+id.Name, "GIT_AUTHOR_EMAIL="+id.Email,
-		"GIT_COMMITTER_NAME="+id.Name, "GIT_COMMITTER_EMAIL="+id.Email,
+		"GH_TOKEN="+tok,
+		"GITHUB_TOKEN="+tok,
 	)
+	env = append(env, identityEnv(id)...)
 	if c.cfg.Host != "github.com" {
-		env = append(env, "GH_HOST="+c.cfg.Host, "GH_ENTERPRISE_TOKEN="+t.Token)
+		env = append(env, "GH_HOST="+c.cfg.Host, "GH_ENTERPRISE_TOKEN="+tok)
 	}
+	return env, nil
+}
+
+// runAs runs argv with env and explains permission failures.
+func runAs(c *client, argv, env []string) error {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -277,7 +310,7 @@ func execAs(c *client, argv []string) error {
 	cmd.Stderr = io.MultiWriter(os.Stderr, tail)
 	// Don't hang on background children (git maintenance) that inherit stderr.
 	cmd.WaitDelay = 2 * time.Second
-	err = cmd.Run()
+	err := cmd.Run()
 	if errors.Is(err, exec.ErrWaitDelay) {
 		err = nil
 	}

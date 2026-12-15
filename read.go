@@ -104,7 +104,7 @@ func read(c *client, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	t, err := c.readToken(owner, repo, res.perm)
+	t, err := c.scopedToken(owner, repo, res.perm)
 	if err != nil {
 		return err
 	}
@@ -156,9 +156,9 @@ func read(c *client, args []string, out io.Writer) error {
 	}
 }
 
-// readToken mints a token limited to one repo and perm. It is deliberately not
+// scopedToken mints a token limited to one repo and perm. It is deliberately not
 // cached, so it can never be mixed up with the full token that exec uses.
-func (c *client) readToken(owner, repo string, perm map[string]string) (*token, error) {
+func (c *client) scopedToken(owner, repo string, perm map[string]string) (*token, error) {
 	id, err := c.installationID(owner, repo)
 	if err != nil {
 		return nil, err
@@ -171,10 +171,13 @@ func (c *client) readToken(owner, repo string, perm map[string]string) (*token, 
 	body := map[string]any{"repositories": []string{repo}, "permissions": perm}
 	if err := c.do("POST", "/app/installations/"+id+"/access_tokens", j, body, &t); err != nil {
 		if strings.Contains(err.Error(), ": 422 ") {
+			var ps []string
 			for p, level := range perm {
-				return nil, fmt.Errorf("%w\nghapp: this needs the %q permission (%s), and the app must have access to %s/%s; run `ghapp doctor %s/%s`",
-					err, p, level, owner, repo, owner, repo)
+				ps = append(ps, fmt.Sprintf("%q permission (%s)", p, level))
 			}
+			sort.Strings(ps)
+			return nil, fmt.Errorf("%w\nghapp: this needs the %s, and the app must have access to %s/%s; run `ghapp doctor %s/%s`",
+				err, strings.Join(ps, " and "), owner, repo, owner, repo)
 		}
 		return nil, err
 	}
