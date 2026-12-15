@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,8 @@ const usage = `ghapp — act as a GitHub App for git and gh
 Usage:
   ghapp exec -- <cmd> [args...]   run cmd with the app's token and bot identity
                                   (e.g. ghapp exec -- git push; ghapp exec -- gh pr create)
-  ghapp commit [args...]          git commit as the bot
+  ghapp commit -m MSG [-a] [--amend] [-- paths...]
+                                  git commit as the bot
   ghapp push                      push the current branch to origin; never the default
                                   branch, never a force push
   ghapp pr create|comment|reply   open a pull request, comment, or answer a review
@@ -108,7 +110,7 @@ func run(args []string) error {
 		fmt.Println(t.Token)
 		return nil
 	case "whoami":
-		id, err := c.botIdentity()
+		id, err := c.botIdentity("")
 		if err != nil {
 			return err
 		}
@@ -264,10 +266,18 @@ func identityEnv(id *identity) []string {
 	}
 }
 
-// appEnv is the environment that makes git and gh act as the app with tok. The
-// extra git settings come last, so they win.
-func appEnv(c *client, tok string, extra ...[2]string) ([]string, error) {
-	id, err := c.botIdentity()
+// tokenlessEnv is the environment without the GitHub tokens gh would pick up, so
+// hooks and child processes can't act as the human through them.
+func tokenlessEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.Contains([]string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}, k)
+	})
+}
+
+// appEnv is the environment that makes git and gh act as the app with tok.
+func appEnv(c *client, tok string) ([]string, error) {
+	id, err := c.botIdentity(tok)
 	if err != nil {
 		return nil, err
 	}
@@ -275,8 +285,7 @@ func appEnv(c *client, tok string, extra ...[2]string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	settings = append(settings, extra...)
-	env := os.Environ()
+	env := tokenlessEnv()
 	n, _ := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT"))
 	for _, kv := range settings {
 		env = append(env,

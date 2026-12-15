@@ -304,16 +304,38 @@ func (c *client) tokenFor(id string) (*token, error) {
 	return &t, nil
 }
 
-// anyInstallationToken returns a token for the configured installation, else the
-// origin repo's (usually cached already), else the app's first active one. Any
-// installation token may read public user profiles.
-func (c *client) anyInstallationToken() (*token, error) {
+// mint returns a new token with only perm, for all the installation's repos or just
+// the named ones. It is deliberately not cached, so it can never be mixed up with
+// the full token that exec uses.
+func (c *client) mint(id string, perm map[string]string, repos ...string) (*token, error) {
+	j, err := c.jwt()
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"permissions": perm}
+	if len(repos) > 0 {
+		body["repositories"] = repos
+	}
+	var t token
+	if err := c.do("POST", "/app/installations/"+id+"/access_tokens", j, body, &t); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// profileToken returns a token that can only read metadata, enough to look up a
+// public user profile. It uses the configured installation, else the origin repo's,
+// else the app's first active one.
+func (c *client) profileToken() (*token, error) {
+	perm := readPerm("metadata")
 	if c.cfg.InstallationID != "" {
-		return c.installationToken("", "")
+		return c.mint(c.cfg.InstallationID, perm)
 	}
 	if owner, repo := originRepo(c.cfg.Host); owner != "" {
-		if t, err := c.installationToken(owner, repo); err == nil {
-			return t, nil
+		if id, err := c.installationID(owner, repo); err == nil {
+			if t, err := c.mint(id, perm); err == nil {
+				return t, nil
+			}
 		} // e.g. the app isn't installed on this repo: try its other installations
 	}
 	j, err := c.jwt()
@@ -330,7 +352,7 @@ func (c *client) anyInstallationToken() (*token, error) {
 		}
 		for _, in := range insts {
 			if in.SuspendedAt == nil {
-				return c.tokenFor(strconv.FormatInt(in.ID, 10))
+				return c.mint(strconv.FormatInt(in.ID, 10), perm)
 			}
 		}
 		if len(insts) < 100 {
@@ -345,7 +367,8 @@ type identity struct {
 }
 
 // botIdentity returns the "<slug>[bot]" name and noreply email GitHub attributes to the App.
-func (c *client) botIdentity() (*identity, error) {
+// If it isn't cached, it is looked up with tok, or with a metadata-only token if tok is "".
+func (c *client) botIdentity(tok string) (*identity, error) {
 	cachePath := filepath.Join(c.cacheDir, "identity-"+c.cfg.Host+"-"+c.cfg.AppID+".json")
 	var id identity
 	if readCache(cachePath, &id) && id.Name != "" {
@@ -363,14 +386,17 @@ func (c *client) botIdentity() (*identity, error) {
 	}
 	login := app.Slug + "[bot]"
 	// GHE.com rejects anonymous API calls, so look the bot up with a token.
-	t, err := c.anyInstallationToken()
-	if err != nil {
-		return nil, err
+	if tok == "" {
+		t, err := c.profileToken()
+		if err != nil {
+			return nil, err
+		}
+		tok = t.Token
 	}
 	var user struct {
 		ID int64 `json:"id"`
 	}
-	if err := c.do("GET", "/users/"+url.PathEscape(login), t.Token, nil, &user); err != nil {
+	if err := c.do("GET", "/users/"+url.PathEscape(login), tok, nil, &user); err != nil {
 		return nil, err
 	}
 	id = identity{Name: login, Email: fmt.Sprintf("%d+%s@users.noreply.%s", user.ID, login, c.cfg.Host)}

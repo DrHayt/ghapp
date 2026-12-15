@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,17 +15,22 @@ import (
 	"testing"
 )
 
-// writeRepo enters a new clone of acme/widgets on branch feat/x. Pushes to GitHub
-// land in the bare repo it returns. The human's git config is hostile on purpose.
-func writeRepo(t *testing.T) (bare string, git func(args ...string) string) {
+// writeRepo enters a new clone of acme/widgets on branch feat/x, with origin on a
+// local HTTPS git server that accepts only the scoped token. It returns the server's
+// host and bare repo. The human's git config is hostile on purpose.
+func writeRepo(t *testing.T) (host, bare string, git func(args ...string) string) {
 	t.Helper()
 	tmp := t.TempDir()
-	bare = filepath.Join(tmp, "bare.git")
+	bare = filepath.Join(tmp, "srv", "acme", "widgets.git")
 	work := filepath.Join(tmp, "work")
 	t.Setenv("HOME", tmp)
 	t.Setenv("XDG_CONFIG_HOME", tmp)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("GIT_SSL_NO_VERIFY", "1")
+	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+		t.Setenv(k, "HUMAN")
+	}
 	git = func(args ...string) string {
 		t.Helper()
 		out, err := exec.Command("git", args...).CombinedOutput()
@@ -31,7 +39,25 @@ func writeRepo(t *testing.T) (bare string, git func(args ...string) string) {
 		}
 		return strings.TrimSpace(string(out))
 	}
+	backend := &cgi.Handler{Path: filepath.Join(git("--exec-path"), "git-http-backend"),
+		Env: []string{"GIT_PROJECT_ROOT=" + filepath.Join(tmp, "srv"), "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=bot"}}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if user, pass, _ := r.BasicAuth(); user != "x-access-token" || pass != "ghs_scoped" {
+			if auth != "" {
+				t.Errorf("git server got Authorization %q", auth)
+			}
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			w.WriteHeader(401)
+			return
+		}
+		backend.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	host = strings.TrimPrefix(srv.URL, "https://")
+
 	git("init", "-q", "--bare", bare)
+	git("init", "-q", "--bare", filepath.Join(tmp, "wrong.git"))
 	git("init", "-q", "-b", "main", work)
 	t.Chdir(work)
 	git("config", "--global", "user.name", "Human")
@@ -39,20 +65,24 @@ func writeRepo(t *testing.T) (bare string, git func(args ...string) string) {
 	git("config", "--global", "commit.gpgSign", "true")
 	git("config", "--global", "gpg.program", "false") // signing would fail
 	git("config", "--global", "push.followTags", "true")
-	// The longest match wins, so this beats ghapp's own rewrites.
-	git("config", "--global", "url."+bare+".insteadOf", "https://github.com/acme/widgets.git")
-	git("config", "--global", "url."+bare+".pushInsteadOf", "https://github.com/acme/widgets.git")
-	git("remote", "add", "origin", "git@github.com:acme/widgets.git")
+	git("config", "--global", "credential.helper", "!f() { echo username=human; echo password=HUMAN; }; f")
+	git("config", "--global", "http.extraHeader", "Authorization: Basic HUMAN1")
+	git("config", "--global", "http."+srv.URL+"/.extraHeader", "Authorization: Basic HUMAN2")
+	git("config", "--global", "http."+srv.URL+"/acme/widgets.git.extraHeader", "Authorization: Basic HUMAN3")
+	git("config", "--global", "url."+filepath.Join(tmp, "wrong")+".insteadOf", srv.URL+"/acme/widgets")
+	git("config", "--global", "url."+filepath.Join(tmp, "wrong")+".pushInsteadOf", srv.URL+"/acme/widgets")
+	// The user name keeps those rules from rewriting origin itself, only the push URL.
+	git("remote", "add", "origin", "https://me@"+host+"/acme/widgets.git")
 	git("config", "remote.origin.pushurl", filepath.Join(tmp, "wrong.git"))
 	git("config", "remote.origin.push", "+refs/heads/*:refs/heads/*")
-	git("-c", "commit.gpgSign=false", "commit", "-q", "--allow-empty", "-m", "first")
+	git("commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "first")
 	git("checkout", "-q", "-b", "feat/x")
-	return bare, git
+	return host, bare, git
 }
 
 // writeAPI fakes the GitHub endpoints the write commands use and records the
 // permissions of each minted token and each POSTed body by path.
-func writeAPI(t *testing.T, denied string) (c *client, minted *[]string, posts map[string]map[string]any) {
+func writeAPI(t *testing.T, host, denied string) (c *client, minted *[]string, posts map[string]map[string]any) {
 	minted, posts = &[]string{}, map[string]map[string]any{}
 	c = testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -60,6 +90,8 @@ func writeAPI(t *testing.T, denied string) (c *client, minted *[]string, posts m
 		switch k := r.Method + " " + r.URL.Path; k {
 		case "GET /repos/acme/widgets/installation":
 			fmt.Fprint(w, `{"id":42}`)
+		case "GET /app":
+			fmt.Fprint(w, `{"slug":"bot"}`)
 		case "POST /app/installations/42/access_tokens":
 			p := fmt.Sprint(body["permissions"])
 			if fmt.Sprint(body["repositories"]) != "[widgets]" {
@@ -75,6 +107,10 @@ func writeAPI(t *testing.T, denied string) (c *client, minted *[]string, posts m
 			if r.Header.Get("Authorization") != "Bearer ghs_scoped" {
 				t.Errorf("%s: wrong token", k)
 			}
+			if k == "GET /users/bot[bot]" {
+				fmt.Fprint(w, `{"id":9}`)
+				return
+			}
 			if k == "GET /repos/acme/widgets" {
 				fmt.Fprint(w, `{"default_branch":"main"}`)
 				return
@@ -86,18 +122,23 @@ func writeAPI(t *testing.T, denied string) (c *client, minted *[]string, posts m
 			fmt.Fprint(w, `{"html_url":"https://github.com/acme/widgets/result"}`)
 		}
 	})
-	writeCache(filepath.Join(c.cacheDir, "identity-github.com-1.json"), identity{"bot[bot]", "9+bot[bot]@x"})
+	c.cfg.Host = host
+	writeCache(filepath.Join(c.cacheDir, "identity-"+host+"-1.json"), identity{"bot[bot]", "9+bot[bot]@x"})
 	return c, minted, posts
 }
 
 func TestPushSendsOnlyTheCurrentBranch(t *testing.T) {
-	bare, git := writeRepo(t)
-	c, minted, _ := writeAPI(t, "")
+	host, bare, git := writeRepo(t)
+	c, minted, _ := writeAPI(t, host, "")
 	git("-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "tag", "-a", "v1", "-m", "v1")
 	git("tag", "feat/x") // makes the short branch name ambiguous
 	// The hook sees what git was given: the reduced token, also as its credential.
-	hook := "#!/bin/sh\n{ echo \"$GH_TOKEN\"; printf 'protocol=https\\nhost=github.com\\npath=acme/widgets.git\\n\\n' | git credential fill; } > ../hook.out\n"
+	hook := "#!/bin/sh\n{ echo \"$GH_TOKEN\"; printf 'protocol=https\\nhost=" + host + "\\npath=acme/widgets.git\\n\\n' | git credential fill; } > ../hook.out\n"
 	if err := os.WriteFile(".git/hooks/pre-push", []byte(hook), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// With no cached identity, push must look it up without minting another token.
+	if err := os.Remove(filepath.Join(c.cacheDir, "identity-"+host+"-1.json")); err != nil {
 		t.Fatal(err)
 	}
 	if err := pushBranch(c, nil); err != nil {
@@ -126,8 +167,8 @@ func TestPushSendsOnlyTheCurrentBranch(t *testing.T) {
 }
 
 func TestPushRefuses(t *testing.T) {
-	bare, git := writeRepo(t)
-	c, _, _ := writeAPI(t, "")
+	host, bare, git := writeRepo(t)
+	c, _, _ := writeAPI(t, host, "")
 	for _, args := range [][]string{{"--force"}, {"-u", "origin", "feat/x"}, {"main"}, {":feat/x"}} {
 		if err := pushBranch(c, args); err == nil || !strings.Contains(err.Error(), "no arguments") {
 			t.Errorf("%v: %v", args, err)
@@ -143,8 +184,19 @@ func TestPushRefuses(t *testing.T) {
 	}
 	git("checkout", "-q", "feat/x")
 	git("remote", "set-url", "origin", "https://gitlab.com/acme/widgets.git")
-	if err := pushBranch(c, nil); err == nil || !strings.Contains(err.Error(), "origin is on github.com") {
+	if err := pushBranch(c, nil); err == nil || !strings.Contains(err.Error(), "origin is on "+host) {
 		t.Errorf("other host: %v", err)
+	}
+	// A rule for the exact URL could win over ghapp's own, so it must stop the push.
+	dest := "https://" + host + "/acme/widgets.git"
+	git("remote", "set-url", "origin", "https://me@"+host+"/acme/widgets.git")
+	for _, k := range []string{"insteadOf", "pushInsteadOf"} {
+		k = "url." + filepath.Join(t.TempDir(), "x.git") + "." + k
+		git("config", k, dest)
+		if err := pushBranch(c, nil); err == nil || !strings.Contains(err.Error(), "redirects "+dest) {
+			t.Errorf("%s: %v", k, err)
+		}
+		git("config", "--unset", k)
 	}
 	if got := git("--git-dir", bare, "for-each-ref"); got != "" {
 		t.Errorf("something was pushed: %s", got)
@@ -157,8 +209,8 @@ func TestPushWorkflowsPermission(t *testing.T) {
 		"workflows": "[map[contents:write]]", // GitHub decides whether the push is allowed
 	} {
 		t.Run("denied="+denied, func(t *testing.T) {
-			_, git := writeRepo(t)
-			c, minted, _ := writeAPI(t, denied)
+			host, _, git := writeRepo(t)
+			c, minted, _ := writeAPI(t, host, denied)
 			os.MkdirAll(".github/workflows", 0o700)
 			os.MkdirAll("sub", 0o700)
 			os.WriteFile(".github/workflows/ci.yml", []byte("on: push\n"), 0o600)
@@ -176,27 +228,84 @@ func TestPushWorkflowsPermission(t *testing.T) {
 }
 
 func TestCommitIsTheBot(t *testing.T) {
-	_, git := writeRepo(t)
-	c, minted, _ := writeAPI(t, "")
+	host, _, git := writeRepo(t)
+	c, minted, _ := writeAPI(t, host, "")
 	t.Setenv("GIT_AUTHOR_NAME", "Human")
-	if err := commit(c, []string{"-q", "--allow-empty", "-m", "by the bot"}); err != nil {
-		t.Fatal(err)
+	const bot = "bot[bot] <9+bot[bot]@x>|bot[bot] <9+bot[bot]@x>|"
+	// Record only these variables: a failure must not print the developer's real secrets.
+	os.WriteFile(".git/hooks/pre-commit", []byte("#!/bin/sh\necho \"tokens=$GH_TOKEN$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN$GITHUB_ENTERPRISE_TOKEN\" > ../hook.out\n"), 0o700)
+	check := func(subject string, args ...string) {
+		t.Helper()
+		if err := commit(c, args); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if got := git("log", "-1", "--format=%an <%ae>|%cn <%ce>|%s"); got != bot+subject {
+			t.Errorf("%v: commit = %q", args, got)
+		}
 	}
-	if got := git("log", "-1", "--format=%an <%ae>|%cn <%ce>|%s"); got != "bot[bot] <9+bot[bot]@x>|bot[bot] <9+bot[bot]@x>|by the bot" {
-		t.Errorf("commit = %q", got)
+	// HEAD is the human's commit; amending it must not keep them as the author.
+	check("first", "-q", "--amend", "--no-edit", "--allow-empty")
+	check("--author=Human <h@x>", "-q", "--allow-empty", "-m", "--author=Human <h@x>")
+	os.WriteFile("a", []byte("1"), 0o600)
+	os.WriteFile("b", []byte("1"), 0o600)
+	git("add", "a", "b")
+	check("only a", "-q", "-m", "only a", "--", "a")
+	if got := git("show", "--format=", "--name-only", "HEAD"); got != "a" {
+		t.Errorf("committed %q", got)
+	}
+	os.WriteFile("a", []byte("2"), 0o600)
+	check("all", "-q", "-am", "all")
+	if b, _ := os.ReadFile("../hook.out"); string(b) != "tokens=\n" {
+		t.Errorf("hook saw %q", b)
 	}
 	if len(*minted) != 0 {
 		t.Errorf("commit minted %v", *minted)
 	}
-	for _, a := range []string{"--author=Human <h@x>", "--author", "--au=Human <h@x>"} {
-		if err := commit(c, []string{"--allow-empty", "-m", "x", a}); err == nil || !strings.Contains(err.Error(), "--author") {
-			t.Errorf("%s: %v", a, err)
+	for _, a := range [][]string{
+		{"-m", "x", "--author=Human <h@x>"}, {"-m", "--", "--author=Human <h@x>"}, {"-m", "x", "--au=Human <h@x>"},
+		{"-m", "x", "-S"}, {"-m", "x", "--gpg-sign"}, {"-m", "x", "--gpg"}, {"-C", "HEAD"}, {"-c", "HEAD"},
+		{"-m", "x", "--no-verify"}, {"--allow-empty"}, {"--no-edit"}, {"-m", "x", "-F", "y"}, {},
+	} {
+		if _, err := commitArgs(a); err == nil {
+			t.Errorf("accepted %q", a)
 		}
 	}
 }
 
+func TestIdentityLookupToken(t *testing.T) {
+	var minted []string
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST":
+			b, _ := io.ReadAll(r.Body)
+			minted = append(minted, string(b))
+			fmt.Fprint(w, `{"token":"ghs_profile"}`)
+		case r.URL.Path == "/app":
+			fmt.Fprint(w, `{"slug":"bot"}`)
+		case strings.HasPrefix(r.URL.Path, "/users/"):
+			fmt.Fprintf(w, `{"id":%d}`, map[string]int{"Bearer ghs_profile": 1, "Bearer ghs_given": 2}[r.Header.Get("Authorization")])
+		}
+	})
+	c.cfg.InstallationID = "42"
+	// A caller's token is reused, so push never mints a second one.
+	if id, err := c.botIdentity("ghs_given"); err != nil || id.Email != "2+bot[bot]@users.noreply.github.com" || len(minted) != 0 {
+		t.Errorf("%v %v minted %v", id, err, minted)
+	}
+	// Otherwise the lookup's token can only read metadata, and isn't kept.
+	c.cacheDir = t.TempDir()
+	if id, err := c.botIdentity(""); err != nil || id.Email != "1+bot[bot]@users.noreply.github.com" {
+		t.Errorf("%v %v", id, err)
+	}
+	if fmt.Sprint(minted) != `[{"permissions":{"metadata":"read"}}]` {
+		t.Errorf("minted %v", minted)
+	}
+	if _, err := os.Stat(c.tokenCache("42")); err == nil {
+		t.Error("profile token was cached")
+	}
+}
+
 func TestPR(t *testing.T) {
-	_, _ = writeRepo(t)
+	host, _, _ := writeRepo(t)
 	bodyFile := filepath.Join(t.TempDir(), "body.md")
 	os.WriteFile(bodyFile, []byte("from file"), 0o600)
 	for _, tc := range []struct {
@@ -211,7 +320,7 @@ func TestPR(t *testing.T) {
 		{[]string{"comment", "3", "--body-file", "-"}, "issues/3/comments", map[string]any{"body": "from stdin"}},
 		{[]string{"reply", "3", "77", "--body", "B"}, "pulls/3/comments/77/replies", map[string]any{"body": "B"}},
 	} {
-		c, minted, posts := writeAPI(t, "")
+		c, minted, posts := writeAPI(t, host, "")
 		var out bytes.Buffer
 		if err := pr(c, tc.args, strings.NewReader("from stdin"), &out); err != nil {
 			t.Errorf("%v: %v", tc.args, err)

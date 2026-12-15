@@ -15,10 +15,14 @@ Each write agents need has its own command: `commit`, `push`, `pr create`,
 `pr comment` and `pr reply`. They act only on the repo `origin` points at.
 
 - `push` and `pr` mint an uncached token for that repo, with only the permission
-  needed. `commit` gets no token.
+  needed. `commit` gives git and its hooks no token. If the bot's identity isn't
+  cached, it is looked up with an uncached token that can only read metadata.
+- `commit` takes a short, fixed list of options and always passes `--no-gpg-sign`,
+  plus `--reset-author` when amending.
 - `push` takes no arguments. It pushes the current branch to the same name by URL
-  and full refspec, so git config can't redirect it or force it. It refuses the
-  default branch.
+  and full refspec, so git config can't force it. It clears inherited
+  `http.extraHeader` values, outranks URL rewrite rules, and stops if a rule for the
+  exact URL could still win. It refuses the default branch.
 - `pr` calls the REST API directly. There is no merge, approve or review command.
 
 ## Rejected alternatives
@@ -27,6 +31,10 @@ Each write agents need has its own command: `commit`, `push`, `pr create`,
   app's full token.
 - **Pass-through `ghapp push [git push args]`**: rejected because `--force`,
   `--delete` and `HEAD:main` would be covered by the same allow rule.
+- **Pass-through `ghapp commit [git commit args]` that rejects bad options**: rejected
+  because it was tried and failed. Finding `--author` or `-S` reliably means copying
+  git's option parser, including abbreviations and option values, and `-C` and
+  `--amend` also keep another author.
 - **Run `gh pr create` inside `ghapp pr`**: rejected because it needs `gh`, and its
   flags grow without review. The cost is that reviewers, labels and `--fill` are
   missing.

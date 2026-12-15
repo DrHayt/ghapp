@@ -156,20 +156,14 @@ func read(c *client, args []string, out io.Writer) error {
 	}
 }
 
-// scopedToken mints a token limited to one repo and perm. It is deliberately not
-// cached, so it can never be mixed up with the full token that exec uses.
+// scopedToken mints an uncached token limited to one repo and perm.
 func (c *client) scopedToken(owner, repo string, perm map[string]string) (*token, error) {
 	id, err := c.installationID(owner, repo)
 	if err != nil {
 		return nil, err
 	}
-	j, err := c.jwt()
+	t, err := c.mint(id, perm, repo)
 	if err != nil {
-		return nil, err
-	}
-	var t token
-	body := map[string]any{"repositories": []string{repo}, "permissions": perm}
-	if err := c.do("POST", "/app/installations/"+id+"/access_tokens", j, body, &t); err != nil {
 		if strings.Contains(err.Error(), ": 422 ") {
 			var ps []string
 			for p, level := range perm {
@@ -181,5 +175,5 @@ func (c *client) scopedToken(owner, repo string, perm map[string]string) (*token
 		}
 		return nil, err
 	}
-	return &t, nil
+	return t, nil
 }

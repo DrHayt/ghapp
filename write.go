@@ -7,12 +7,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 )
 
 // DECISION: one command per write, each with a token limited to this repo and
-// that write, so permission rules can name them. Do not add pass-through flags to
-// push, or merge/approve commands (see docs/decisions/0004-one-command-per-write.md).
+// that write, so permission rules can name them. Do not add pass-through flags,
+// or merge/approve commands (see docs/decisions/0004-one-command-per-write.md).
 
 const prUsage = `usage:
   ghapp pr create --title T [--body B | --body-file F] [--base BRANCH] [--draft]
@@ -97,18 +98,32 @@ func pushBranch(c *client, args []string) error {
 	if branch == def {
 		return fmt.Errorf("ghapp push: refusing to push to the default branch %s; create a branch first", def)
 	}
-	// git must use this token, not the full one that `ghapp git-credential` returns.
-	helper := "credential.https://" + c.cfg.Host + ".helper"
-	env, err := appEnv(c, t.Token,
-		[2]string{helper, ""},
-		[2]string{helper, `!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f`})
+	env, err := appEnv(c, t.Token)
 	if err != nil {
 		return err
 	}
 	// The URL and full refspec keep remote.origin.* and push.* config (pushurl,
 	// mirror, "+" refspecs) from changing what is pushed or where.
-	err = runAs(c, []string{"git", "push", "--no-follow-tags", "--recurse-submodules=no",
-		"https://" + c.cfg.Host + "/" + owner + "/" + repo + ".git", ref + ":" + ref}, env)
+	host := "https://" + c.cfg.Host
+	dest := host + "/" + owner + "/" + repo + ".git"
+	git := []string{"git"}
+	for _, kv := range [][2]string{
+		// Use this token, not the full one that `ghapp git-credential` returns.
+		{"credential." + host + ".helper", ""},
+		{"credential." + host + ".helper", `!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f`},
+		// An inherited Authorization header would be sent instead. An empty value
+		// clears the list, and only the most specific URL is sure to apply.
+		{"http." + dest + ".extraHeader", ""},
+		// git prefers the longest rewrite rule, and none is longer than the whole URL.
+		{"url." + dest + ".insteadOf", dest},
+		{"url." + dest + ".pushInsteadOf", dest},
+	} {
+		git = append(git, "-c", kv[0]+"="+kv[1])
+	}
+	if err := checkNotRewritten(git, env, dest); err != nil {
+		return err
+	}
+	err = runAs(c, append(git, "push", "--no-follow-tags", "--recurse-submodules=no", dest, ref+":"+ref), env)
 	if err != nil {
 		return err
 	}
@@ -134,24 +149,102 @@ func touchesWorkflows(ref string) bool {
 	return err == nil && len(strings.TrimSpace(string(out))) > 0
 }
 
-// commit runs git commit as the bot. It needs no token, so none is in its environment.
-func commit(c *client, args []string) error {
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		// git accepts abbreviations; --au is the shortest unambiguous one.
-		if name, _, _ := strings.Cut(a, "="); len(name) >= 4 && strings.HasPrefix("--author", name) {
-			return errors.New("ghapp commit: --author is not allowed; commits are authored by the bot")
+// checkNotRewritten fails if another rule rewrites exactly dest. Such a rule ties
+// with the one pushBranch sets, and git then uses whichever it read first.
+func checkNotRewritten(git, env []string, dest string) error {
+	cmd := exec.Command(git[0], append(slices.Clone(git[1:]), "config", "-z", "--get-regexp", `^url\..*\.(push)?insteadof$`)...)
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("ghapp push: cannot read git's URL rewrite rules: %w", err)
+	}
+	for _, e := range strings.Split(string(out), "\x00") {
+		k, v, _ := strings.Cut(e, "\n")
+		if v == dest && !strings.HasPrefix(k, "url."+dest+".") {
+			return fmt.Errorf("ghapp push: refusing to push: git config %s redirects %s elsewhere", k, dest)
 		}
 	}
-	id, err := c.botIdentity()
+	return nil
+}
+
+const commitUsage = `usage: ghapp commit (-m MSG | -F FILE) [-a] [--amend [--no-edit]] [--allow-empty] [-q] [-- paths...]
+
+Commits are authored by the bot and never signed; --amend makes the bot the author.`
+
+// commitArgs turns the few supported options into git's arguments. The list is
+// closed because git has many ways to set another author or sign as the human.
+func commitArgs(args []string) ([]string, error) {
+	var msgs []string
+	var file string
+	var all, amend, noEdit, empty, quiet bool
+	fs := flag.NewFlagSet("commit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	addMsg := func(m string) error { msgs = append(msgs, m); return nil }
+	fs.Func("m", "", addMsg)
+	fs.Func("message", "", addMsg)
+	fs.Func("am", "", func(m string) error { all = true; return addMsg(m) })
+	fs.StringVar(&file, "F", "", "")
+	fs.StringVar(&file, "file", "", "")
+	fs.BoolVar(&all, "a", false, "")
+	fs.BoolVar(&all, "all", false, "")
+	fs.BoolVar(&amend, "amend", false, "")
+	fs.BoolVar(&noEdit, "no-edit", false, "")
+	fs.BoolVar(&empty, "allow-empty", false, "")
+	fs.BoolVar(&quiet, "q", false, "")
+	fs.BoolVar(&quiet, "quiet", false, "")
+	err := fs.Parse(args)
+	given := 0
+	for _, b := range []bool{len(msgs) > 0, file != "", noEdit} {
+		if b {
+			given++
+		}
+	}
+	switch {
+	case err != nil:
+	case noEdit && !amend:
+		err = errors.New("--no-edit needs --amend")
+	case given != 1:
+		err = errors.New("give one of -m, -F, or --amend --no-edit")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ghapp commit: %w\n\n%s", err, commitUsage)
+	}
+	out := []string{"commit", "--no-gpg-sign"}
+	for _, m := range msgs {
+		out = append(out, "--message="+m)
+	}
+	if file != "" {
+		out = append(out, "--file="+file)
+	}
+	for _, o := range []struct {
+		on   bool
+		args []string
+	}{
+		{all, []string{"--all"}},
+		{amend, []string{"--amend", "--reset-author"}}, // --amend alone keeps the old author
+		{noEdit, []string{"--no-edit"}},
+		{empty, []string{"--allow-empty"}},
+		{quiet, []string{"--quiet"}},
+	} {
+		if o.on {
+			out = append(out, o.args...)
+		}
+	}
+	return append(append(out, "--"), fs.Args()...), nil
+}
+
+// commit runs git commit as the bot, with no token in its environment.
+func commit(c *client, args []string) error {
+	gitArgs, err := commitArgs(args)
 	if err != nil {
 		return err
 	}
-	// The human's signing key must not vouch for the bot's commits.
-	cmd := exec.Command("git", append([]string{"-c", "commit.gpgSign=false", "commit"}, args...)...)
-	cmd.Env = append(os.Environ(), identityEnv(id)...)
+	id, err := c.botIdentity("")
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("git", gitArgs...)
+	cmd.Env = append(tokenlessEnv(), identityEnv(id)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }

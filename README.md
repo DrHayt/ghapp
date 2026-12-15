@@ -91,7 +91,7 @@ app and key. The credential helper picks the app from the host git asks about.
 
 | Command | What it does |
 |---|---|
-| `ghapp commit [args]` | Runs `git commit` with the bot as author and committer. Takes git's own arguments except `--author`. |
+| `ghapp commit -m MSG` | Commits with the bot as author and committer, never signed. Also `-F FILE`, `-a`, `--amend`, `--no-edit`, `--allow-empty`, `-q` and `-- paths`. `--amend` makes the bot the author. |
 | `ghapp push` | Pushes the current branch to the same name on `origin` and sets its upstream. No arguments: it can't force, delete or push tags, and it refuses the default branch. |
 | `ghapp pr create --title T` | Opens a PR from the current branch. Also `--body` or `--body-file` (`-` for stdin), `--base`, `--draft`. |
 | `ghapp pr comment N` | Comments on PR N (`--body` or `--body-file`). |
@@ -156,6 +156,8 @@ Other agents work the same way: run their git/gh calls through `ghapp exec --`, 
 ## Limitations
 
 - `ghapp push` refuses only the default branch. Protect other branches on GitHub.
+- Git hooks run by `ghapp commit` get no GitHub token from the environment, but a hook that
+  calls `gh` can still use your stored `gh` login.
 - SSH is disabled for git under `exec` and `setup-git`, so a config that rewrites HTTPS to
   SSH fails instead of using your key. SSH remotes on other hosts don't work there.
 - `setup-git` is weaker than `exec`: git lets an exported `GIT_ALLOW_PROTOCOL` override the
