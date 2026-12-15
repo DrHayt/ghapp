@@ -88,7 +88,7 @@ func setupGit(c *client, undo bool) error {
 		return nil
 	}
 	// Resolve everything that can fail before touching the repo.
-	id, err := c.botIdentity()
+	id, err := c.botIdentity("")
 	if err != nil {
 		return err
 	}

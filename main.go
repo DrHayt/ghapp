@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,12 @@ const usage = `ghapp — act as a GitHub App for git and gh
 Usage:
   ghapp exec -- <cmd> [args...]   run cmd with the app's token and bot identity
                                   (e.g. ghapp exec -- git push; ghapp exec -- gh pr create)
+  ghapp commit -m MSG [-a] [--amend] [-- paths...]
+                                  git commit as the bot
+  ghapp push                      push the current branch to origin; never the default
+                                  branch, never a force push
+  ghapp pr create|comment|reply   open a pull request, comment, or answer a review
+                                  thread (run "ghapp pr" for the flags)
   ghapp read <resource> [host/]<owner>/<repo> [number|ref]
                                   fetch PR, issue, or CI data; GET only, read-only token
   ghapp doctor [[host/]owner/repo]
@@ -103,7 +110,7 @@ func run(args []string) error {
 		fmt.Println(t.Token)
 		return nil
 	case "whoami":
-		id, err := c.botIdentity()
+		id, err := c.botIdentity("")
 		if err != nil {
 			return err
 		}
@@ -118,6 +125,12 @@ func run(args []string) error {
 			return errors.New("ghapp exec: missing command")
 		}
 		return execAs(c, cmd)
+	case "commit":
+		return commit(c, args[1:])
+	case "push":
+		return pushBranch(c, args[1:])
+	case "pr":
+		return pr(c, args[1:], os.Stdin, os.Stdout)
 	case "read":
 		return read(c, args[1:], os.Stdout)
 	case "doctor":
@@ -239,15 +252,40 @@ func execAs(c *client, argv []string) error {
 	if err != nil {
 		return err
 	}
-	id, err := c.botIdentity()
+	env, err := appEnv(c, t.Token)
 	if err != nil {
 		return err
+	}
+	return runAs(c, argv, env)
+}
+
+func identityEnv(id *identity) []string {
+	return []string{
+		"GIT_AUTHOR_NAME=" + id.Name, "GIT_AUTHOR_EMAIL=" + id.Email,
+		"GIT_COMMITTER_NAME=" + id.Name, "GIT_COMMITTER_EMAIL=" + id.Email,
+	}
+}
+
+// tokenlessEnv is the environment without the GitHub tokens gh would pick up, so
+// hooks and child processes can't act as the human through them.
+func tokenlessEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.Contains([]string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}, k)
+	})
+}
+
+// appEnv is the environment that makes git and gh act as the app with tok.
+func appEnv(c *client, tok string) ([]string, error) {
+	id, err := c.botIdentity(tok)
+	if err != nil {
+		return nil, err
 	}
 	settings, err := gitSettings(c)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	env := os.Environ()
+	env := tokenlessEnv()
 	n, _ := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT"))
 	for _, kv := range settings {
 		env = append(env,
@@ -258,14 +296,18 @@ func execAs(c *client, argv []string) error {
 	env = append(env,
 		fmt.Sprintf("GIT_CONFIG_COUNT=%d", n),
 		"GIT_SSH_COMMAND="+sshBlocked,
-		"GH_TOKEN="+t.Token,
-		"GITHUB_TOKEN="+t.Token,
-		"GIT_AUTHOR_NAME="+id.Name, "GIT_AUTHOR_EMAIL="+id.Email,
-		"GIT_COMMITTER_NAME="+id.Name, "GIT_COMMITTER_EMAIL="+id.Email,
+		"GH_TOKEN="+tok,
+		"GITHUB_TOKEN="+tok,
 	)
+	env = append(env, identityEnv(id)...)
 	if c.cfg.Host != "github.com" {
-		env = append(env, "GH_HOST="+c.cfg.Host, "GH_ENTERPRISE_TOKEN="+t.Token)
+		env = append(env, "GH_HOST="+c.cfg.Host, "GH_ENTERPRISE_TOKEN="+tok)
 	}
+	return env, nil
+}
+
+// runAs runs argv with env and explains permission failures.
+func runAs(c *client, argv, env []string) error {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -277,7 +319,7 @@ func execAs(c *client, argv []string) error {
 	cmd.Stderr = io.MultiWriter(os.Stderr, tail)
 	// Don't hang on background children (git maintenance) that inherit stderr.
 	cmd.WaitDelay = 2 * time.Second
-	err = cmd.Run()
+	err := cmd.Run()
 	if errors.Is(err, exec.ErrWaitDelay) {
 		err = nil
 	}

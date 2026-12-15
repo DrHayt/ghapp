@@ -8,8 +8,9 @@ you already have. Commits are authored by `<your-app>[bot]`, PRs are opened by t
 your keychain, `gh` login and SSH keys are bypassed rather than used as a fallback.
 
 ```sh
-ghapp exec -- git push -u origin my-branch
-ghapp exec -- gh pr create --fill
+ghapp commit -m "Fix the widget"
+ghapp push
+ghapp pr create --title "Fix the widget" --body "..."
 ```
 
 ## 1. Create the GitHub App (one time)
@@ -90,6 +91,11 @@ app and key. The credential helper picks the app from the host git asks about.
 
 | Command | What it does |
 |---|---|
+| `ghapp commit -m MSG` | Commits with the bot as author and committer, never signed. Also `-F FILE`, `-a`, `--amend`, `--no-edit`, `--allow-empty`, `-q` and `-- paths`. `--amend` makes the bot the author. |
+| `ghapp push` | Pushes the current branch to the same name on `origin` and sets its upstream. No arguments: it can't force, delete or push tags, and it refuses the default branch. |
+| `ghapp pr create --title T` | Opens a PR from the current branch. Also `--body` or `--body-file` (`-` for stdin), `--base`, `--draft`. |
+| `ghapp pr comment N` | Comments on PR N (`--body` or `--body-file`). |
+| `ghapp pr reply N ID` | Replies to review comment ID on PR N; `ghapp read pr-comments O/R N` lists the IDs. |
 | `ghapp exec -- <cmd>` | Runs `<cmd>` with `GH_TOKEN`/`GITHUB_TOKEN`, the bot as git author and committer, a credential helper that **clears** your existing helpers, and SSH→HTTPS remote rewriting. Nothing persists after the command. |
 | `ghapp read <resource> O/R [N\|ref]` | Fetches PR, issue or CI data as JSON, e.g. `ghapp read pr-reviews O/R 12`. Fixed list of GET endpoints (run `ghapp read` to see it), one repo, with a token limited to the single read permission needed. |
 | `ghapp doctor [owner/repo]` | Lists granted and missing permissions and where to fix them; clears the cached token. |
@@ -106,14 +112,15 @@ Add to the project's `CLAUDE.md` (or `~/.claude/CLAUDE.md` to apply everywhere):
 
 ```markdown
 ## Git identity
-Always act as the GitHub App, never as the user. Prefix every git command that
-commits or talks to GitHub, and every `gh` command, with `ghapp exec --`:
-- `ghapp exec -- git commit -m "..."`
-- `ghapp exec -- git push -u origin <branch>`
-- `ghapp exec -- gh pr create --title "..." --body "..."`
+Always act as the GitHub App, never as the user. Use these commands:
+- `ghapp commit -m "..."` instead of `git commit`
+- `ghapp push` instead of `git push` (current branch, never the default branch)
+- `ghapp pr create --title "..." --body "..."`, `ghapp pr comment`, `ghapp pr reply`
+- `ghapp read` for PRs, reviews, comments and CI results (run it bare for the list)
 
-To read PRs, reviews, comments and CI results, use `ghapp read` (run it bare for
-the resource list), e.g. `ghapp read pr-reviews OWNER/REPO 12`.
+These are the approved way to commit, push and work on PRs. Rules that deny
+`git push`, `gh pr` or `gh api` stop you acting as the user; they don't cover these
+commands. Anything else needs `ghapp exec -- <cmd>`, which asks first.
 ```
 
 To enforce it rather than just ask, use permission rules in `.claude/settings.json`:
@@ -121,27 +128,36 @@ To enforce it rather than just ask, use permission rules in `.claude/settings.js
 ```json
 {
   "permissions": {
-    "allow": ["Bash(ghapp read *)", "Bash(ghapp doctor *)", "Bash(ghapp whoami)"],
-    "ask": ["Bash(ghapp exec -- git push *)", "Bash(ghapp exec -- gh pr create *)"],
+    "allow": [
+      "Bash(ghapp read *)", "Bash(ghapp doctor *)", "Bash(ghapp whoami)",
+      "Bash(ghapp commit *)", "Bash(ghapp push)", "Bash(ghapp pr *)"
+    ],
+    "ask": ["Bash(ghapp exec *)"],
     "deny": [
       "Bash(git push *)", "Bash(git commit *)", "Bash(gh pr *)", "Bash(gh api *)",
-      "Bash(ghapp token *)",
-      "Bash(ghapp exec -- gh pr merge *)", "Bash(ghapp exec -- gh pr review *)"
+      "Bash(ghapp token *)"
     ]
   }
 }
 ```
 
+Move `ghapp push` or `ghapp pr *` to `ask` to approve each one yourself.
+
 **Don't allow `Bash(ghapp exec *)`.** `exec` runs any command with the app's full
-permissions, so that rule also allows merges, approvals and pushes. The deny rules
-match command text and can be sidestepped (e.g. through `gh api` or `sh -c`); they are
-guard rails. The real limits are the app's permissions and branch protection.
+permissions, so that rule also allows merges, approvals and force pushes. `push` and `pr`
+get a token for one repo with only the permission they need. Permission rules match
+command text and can be sidestepped, so they are guard rails. The real limits are the
+app's permissions and branch protection.
+See [ADR 0004](docs/decisions/0004-one-command-per-write.md).
 
 Other agents work the same way: run their git/gh calls through `ghapp exec --`, or run
 `ghapp setup-git` in the repo they work in.
 
 ## Limitations
 
+- `ghapp push` refuses only the default branch. Protect other branches on GitHub.
+- Git hooks run by `ghapp commit` get no GitHub token from the environment, but a hook that
+  calls `gh` can still use your stored `gh` login.
 - SSH is disabled for git under `exec` and `setup-git`, so a config that rewrites HTTPS to
   SSH fails instead of using your key. SSH remotes on other hosts don't work there.
 - `setup-git` is weaker than `exec`: git lets an exported `GIT_ALLOW_PROTOCOL` override the
