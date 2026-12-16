@@ -1,0 +1,61 @@
+# Started by hand: Actions > release > Run workflow. See docs/decisions/0005-release-from-a-manual-workflow.md.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, e.g. v1.2.3 (needs docs/releases/<version>.md)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the version
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || fail "Run this workflow on main"
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The version must look like v1.2.3"
+          [ -s "docs/releases/$VERSION.md" ] || fail "docs/releases/$VERSION.md is missing"
+          tags=$(git ls-remote --tags origin "refs/tags/$VERSION") || fail "Cannot list tags"
+          [ -z "$tags" ] || fail "$VERSION already exists"
+
+  test:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: ./scripts/build-release.sh "$VERSION"
+      - name: Create the tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$VERSION" dist/*.tar.gz dist/checksums.txt \
+            --target "$GITHUB_SHA" --title "ghapp $VERSION" --notes-file "docs/releases/$VERSION.md"
