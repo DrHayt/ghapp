@@ -26,6 +26,9 @@ var (
 	permPush       = map[string]string{"contents": "write"}
 	permPushWF     = map[string]string{"contents": "write", "workflows": "write"}
 	permPullsWrite = map[string]string{"pull_requests": "write"}
+	// Opening a PR also reads its head and base refs, which a private repo refuses
+	// without contents: read.
+	permPRCreate = map[string]string{"pull_requests": "write", "contents": "read"}
 )
 
 // writeTarget returns the origin repo, the only one the write commands act on.
@@ -332,13 +335,14 @@ func pr(c *client, args []string, stdin io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	head := ""
+	head, perm := "", permPullsWrite
 	if r.action == "create" {
+		perm = permPRCreate
 		if head, err = currentBranch(); err != nil {
 			return err
 		}
 	}
-	t, err := c.scopedToken(owner, repo, permPullsWrite)
+	t, err := c.scopedToken(owner, repo, perm)
 	if err != nil {
 		return err
 	}
@@ -362,7 +366,8 @@ func pr(c *client, args []string, stdin io.Reader, out io.Writer) error {
 		HTMLURL string `json:"html_url"`
 	}
 	if err := c.do("POST", path, t.Token, body, &res); err != nil {
-		if r.action == "create" && strings.Contains(err.Error(), ": 422 ") {
+		if r.action == "create" && strings.Contains(err.Error(), ": 422 ") &&
+			!strings.Contains(err.Error(), "not all refs are readable") { // a permission problem, not an unpushed branch
 			err = fmt.Errorf("%w\nghapp: is %s pushed (`ghapp push`), with commits that %s lacks and no open pull request?", err, head, r.base)
 		}
 		return err

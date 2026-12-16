@@ -329,11 +329,43 @@ func TestPR(t *testing.T) {
 		if got := posts["/repos/acme/widgets/"+tc.path]; len(posts) != 1 || fmt.Sprint(got) != fmt.Sprint(tc.want) {
 			t.Errorf("%v: posted %v", tc.args, posts)
 		}
-		if got := fmt.Sprint(*minted); got != "[map[pull_requests:write]]" {
+		perm := "[map[pull_requests:write]]"
+		if tc.args[0] == "create" { // it also reads the head and base refs
+			perm = "[map[contents:read pull_requests:write]]"
+		}
+		if got := fmt.Sprint(*minted); got != perm {
 			t.Errorf("%v: minted %s", tc.args, got)
 		}
 		if out.String() != "https://github.com/acme/widgets/result\n" {
 			t.Errorf("%v: printed %q", tc.args, out.String())
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPRCreateHint(t *testing.T) {
+	host, _, _ := writeRepo(t)
+	for msg, hint := range map[string]bool{
+		"not all refs are readable":        false, // a permission problem; the branch may well be pushed
+		"No commits between main and feat": true,
+	} {
+		c, _, _ := writeAPI(t, host, "")
+		next := c.http.Transport
+		c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			if !strings.HasSuffix(r.URL.Path, "/pulls") {
+				return next.RoundTrip(r)
+			}
+			w := httptest.NewRecorder()
+			w.WriteHeader(422)
+			fmt.Fprintf(w, `{"message":"Validation Failed","errors":[{"message":%q}]}`, msg)
+			return w.Result(), nil
+		})
+		err := pr(c, []string{"create", "--title", "T"}, nil, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), msg) || strings.Contains(err.Error(), "ghapp push") != hint {
+			t.Errorf("%s: want hint %v, got %v", msg, hint, err)
 		}
 	}
 }

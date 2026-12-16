@@ -145,7 +145,7 @@ Move `ghapp push` or `ghapp pr *` to `ask` to approve each one yourself.
 
 **Don't allow `Bash(ghapp exec *)`.** `exec` runs any command with the app's full
 permissions, so that rule also allows merges, approvals and force pushes. `push` and `pr`
-get a token for one repo with only the permission they need. Permission rules match
+get a token for one repo with only the permissions they need. Permission rules match
 command text and can be sidestepped, so they are guard rails. The real limits are the
 app's permissions and branch protection.
 See [ADR 0004](docs/decisions/0004-one-command-per-write.md).
