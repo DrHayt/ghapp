@@ -169,3 +169,11 @@ Other agents work the same way: run their git/gh calls through `ghapp exec --`, 
   the same command isn't routed through ghapp. See [ADR 0003](docs/decisions/0003-one-app-per-host.md).
 - On GHE.com, the bot's commit email (`ID+slug[bot]@users.noreply.SUBDOMAIN.ghe.com`)
   follows the github.com pattern and hasn't been confirmed against a live tenant.
+
+## Releasing
+
+1. Merge a pull request that adds the notes as `docs/releases/vX.Y.Z.md`.
+2. In **Actions → release → Run workflow**, choose `main` and enter `vX.Y.Z`.
+
+The workflow runs the tests, builds the archives, then creates the tag and the release.
+See [ADR 0005](docs/decisions/0005-release-from-a-manual-workflow.md).
